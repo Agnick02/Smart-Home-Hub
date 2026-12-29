@@ -1,5 +1,7 @@
 package com.smarthome.controller.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,7 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,9 +45,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.smarthome.controller.protocol.DiscoveredTuyaDevice
 import com.smarthome.controller.protocol.SmartThingsApiClient
 import com.smarthome.controller.protocol.VGuardBleManager
 import com.smarthome.controller.viewmodel.SmartHomeViewModel
@@ -90,11 +96,19 @@ fun SmartHomeApp(vm: SmartHomeViewModel, onRequestBlePermissions: () -> Unit) {
                             Text("Smart Home Hub", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White)
                             Text("Redmi Pad & Phone • No PC Needed", fontSize = 12.sp, color = Color(0xFF94A3B8))
                         }
-                        FilterChip(
-                            selected = !state.demoMode,
-                            onClick = { vm.toggleDemoMode() },
-                            label = { Text(if (state.demoMode) "Demo Mode" else "Live Mode") }
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedButton(onClick = {
+                                onRequestBlePermissions()
+                                vm.autoConnectAll()
+                            }) {
+                                Text("Auto-Connect", fontSize = 12.sp)
+                            }
+                            FilterChip(
+                                selected = !state.demoMode,
+                                onClick = { vm.toggleDemoMode() },
+                                label = { Text(if (state.demoMode) "Demo Mode" else "Live Mode") }
+                            )
+                        }
                     }
                 }
 
@@ -482,18 +496,123 @@ private fun WiproSetupDialog(vm: SmartHomeViewModel, onDismiss: () -> Unit) {
     var key by remember { mutableStateOf(light.tuyaLocalKey) }
     var ver by remember { mutableStateOf(light.dpsVersion) }
 
+    var isScanning by remember { mutableStateOf(false) }
+    var scanMsg by remember { mutableStateOf("") }
+    var foundDevices by remember { mutableStateOf<List<DiscoveredTuyaDevice>>(emptyList()) }
+
+    var showCloudHelper by remember { mutableStateOf(false) }
+    var tuyaRegion by remember { mutableStateOf("https://openapi.tuyain.com") }
+    var accessId by remember { mutableStateOf("") }
+    var accessSecret by remember { mutableStateOf("") }
+    var cloudMsg by remember { mutableStateOf("") }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Wipro DS12000 (Direct Wi-Fi LAN)") },
+        title = { Text("Wipro DS12000 (Auto-Discover + LAN)") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Talks straight to your Wipro batten on TCP port 6668 — works offline on home Wi-Fi with zero PC.", fontSize = 12.sp)
-                OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("Batten Local IP (e.g. 192.168.1.42)") })
-                OutlinedTextField(value = devId, onValueChange = { devId = it }, label = { Text("Tuya Device ID") })
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Step 1: Tap Scan Wi-Fi to automatically find your Wipro batten's Local IP and Device ID on your home network.",
+                    fontSize = 12.sp
+                )
+                Button(
+                    onClick = {
+                        isScanning = true
+                        scanMsg = "Scanning Wi-Fi for ~6 seconds..."
+                        vm.scanWiproOnWifi { devices, msg ->
+                            isScanning = false
+                            foundDevices = devices
+                            scanMsg = msg
+                            if (devices.size == 1) {
+                                ip = devices[0].ip
+                                devId = devices[0].deviceId
+                            }
+                        }
+                    },
+                    enabled = !isScanning,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (isScanning) "Scanning Wi-Fi..." else "Scan Wi-Fi (Auto-Fill IP & ID)")
+                }
+
+                if (scanMsg.isNotEmpty()) {
+                    Text(scanMsg, fontSize = 11.sp, color = Color(0xFF7DD3FC))
+                }
+
+                foundDevices.forEach { d ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                ip = d.ip
+                                devId = d.deviceId
+                                scanMsg = "Selected ${d.ip} (${d.deviceId})"
+                            },
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+                    ) {
+                        Text(
+                            "IP: ${d.ip} • ID: ${d.deviceId} (v${d.version})",
+                            modifier = Modifier.padding(10.dp),
+                            fontSize = 11.sp,
+                            color = Color.White
+                        )
+                    }
+                }
+
+                OutlinedTextField(value = ip, onValueChange = { ip = it }, label = { Text("Batten Local IP (auto-filled)") })
+                OutlinedTextField(value = devId, onValueChange = { devId = it }, label = { Text("Tuya Device ID (auto-filled)") })
                 OutlinedTextField(value = key, onValueChange = { key = it }, label = { Text("16-char Tuya Local Key") })
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = ver == "v2", onClick = { ver = "v2" }, label = { Text("DPS v2 (20–23)") })
                     FilterChip(selected = ver == "v1", onClick = { ver = "v1" }, label = { Text("DPS v1 (1–4)") })
+                }
+
+                TextButton(onClick = { showCloudHelper = !showCloudHelper }) {
+                    Text(
+                        if (showCloudHelper) "Hide Auto-Fetch Local Key ▲" else "Auto-Fetch Local Key from Tuya Cloud ▼",
+                        color = Color(0xFFFBBF24),
+                        fontSize = 12.sp
+                    )
+                }
+
+                if (showCloudHelper) {
+                    Text(
+                        "Tuya devices never broadcast their encryption Local Key over Wi-Fi for security. Enter your free iot.tuya.com keys once to fetch it automatically:",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "https://openapi.tuyain.com" to "India",
+                            "https://openapi.tuyaeu.com" to "EU",
+                            "https://openapi.tuyaus.com" to "US"
+                        ).forEach { (url, lbl) ->
+                            FilterChip(
+                                selected = tuyaRegion == url,
+                                onClick = { tuyaRegion = url },
+                                label = { Text(lbl, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(value = accessId, onValueChange = { accessId = it }, label = { Text("Tuya Cloud Access ID") })
+                    OutlinedTextField(value = accessSecret, onValueChange = { accessSecret = it }, label = { Text("Tuya Cloud Access Secret") })
+                    OutlinedButton(
+                        onClick = {
+                            cloudMsg = "Fetching Local Key..."
+                            vm.fetchWiproLocalKey(tuyaRegion, accessId, accessSecret, devId) { fetchedKey, msg ->
+                                cloudMsg = msg
+                                if (!fetchedKey.isNullOrEmpty()) key = fetchedKey
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Auto-Fetch 16-char Local Key") }
+                    if (cloudMsg.isNotEmpty()) {
+                        Text(cloudMsg, fontSize = 11.sp, color = Color(0xFF6EE7B7))
+                    }
                 }
             }
         },
@@ -514,23 +633,44 @@ private fun AtombergSetupDialog(vm: SmartHomeViewModel, onDismiss: () -> Unit) {
     var refresh by remember { mutableStateOf(fan.refreshToken) }
     var devId by remember { mutableStateOf(fan.deviceId) }
     var status by remember { mutableStateOf("") }
+    var discovered by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Atomberg Aris Contour (Direct API v2)") },
+        title = { Text("Atomberg Aris Contour (Auto-Find Fan)") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Enable Developer Mode in the Atomberg Home app to get your API Key & Refresh Token.", fontSize = 12.sp)
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("1-time setup: Open Atomberg Home app → Settings → Enable Developer Mode, paste your API Key & Refresh Token, then tap Auto-Find Fan.", fontSize = 12.sp)
                 OutlinedTextField(value = apiKey, onValueChange = { apiKey = it }, label = { Text("API Key (x-api-key)") })
                 OutlinedTextField(value = refresh, onValueChange = { refresh = it }, label = { Text("Refresh Token") })
-                OutlinedTextField(value = devId, onValueChange = { devId = it }, label = { Text("Device ID") })
-                OutlinedButton(onClick = {
-                    status = "Fetching devices..."
-                    vm.fetchAtombergDevices(apiKey, refresh) { res ->
-                        status = res
-                        devId = vm.state.value.fan.deviceId
+                Button(
+                    onClick = {
+                        status = "Fetching your Atomberg fans..."
+                        vm.fetchAtombergDevicesList(apiKey, refresh) { list, res ->
+                            discovered = list
+                            status = res
+                            if (list.isNotEmpty()) devId = list.first().first
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Auto-Find My Atomberg Fan") }
+                discovered.forEach { (id, name) ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                devId = id
+                                status = "Selected $name ($id)"
+                            },
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+                    ) {
+                        Text("$name • $id", modifier = Modifier.padding(10.dp), fontSize = 12.sp, color = Color.White)
                     }
-                }) { Text("Fetch My Atomberg Device IDs") }
+                }
+                OutlinedTextField(value = devId, onValueChange = { devId = it }, label = { Text("Device ID (auto-filled)") })
                 if (status.isNotEmpty()) Text(status, fontSize = 12.sp, color = Color(0xFF7DD3FC))
             }
         },
@@ -546,33 +686,63 @@ private fun AtombergSetupDialog(vm: SmartHomeViewModel, onDismiss: () -> Unit) {
 
 @Composable
 private fun SmartThingsSetupDialog(vm: SmartHomeViewModel, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
     val fridge = vm.state.collectAsState().value.fridge
     var token by remember { mutableStateOf(fridge.stToken) }
     var devId by remember { mutableStateOf(fridge.stDeviceId) }
     var status by remember { mutableStateOf("") }
+    var discovered by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Samsung RT41HG6A22S8HL (SmartThings)") },
+        title = { Text("Samsung RT41HG6A22S8HL (Auto-Find)") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Create a Personal Access Token at account.smartthings.com/tokens.", fontSize = 12.sp)
-                OutlinedTextField(value = token, onValueChange = { token = it }, label = { Text("SmartThings Token") })
-                OutlinedTextField(value = devId, onValueChange = { devId = it }, label = { Text("Fridge Device ID") })
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        status = "Fetching..."
-                        vm.fetchSmartThingsDevices(token) { res ->
-                            status = res
-                            devId = vm.state.value.fridge.stDeviceId
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("1-time setup: Tap below to generate a SmartThings Personal Access Token, paste it, and tap Auto-Find My Fridge.", fontSize = 12.sp)
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://account.smartthings.com/tokens")))
                         }
-                    }) { Text("Fetch ID") }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Open SmartThings Token Page ↗") }
+                OutlinedTextField(value = token, onValueChange = { token = it }, label = { Text("SmartThings Token") })
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            status = "Finding your Samsung Fridge..."
+                            vm.fetchSmartThingsDevicesList(token) { list, res ->
+                                discovered = list
+                                status = res
+                                devId = vm.state.value.fridge.stDeviceId
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Auto-Find Fridge") }
                     OutlinedButton(onClick = {
                         vm.saveSmartThingsConfig(token, devId)
                         status = "Syncing..."
                         vm.syncFridgeTemps { status = it }
                     }) { Text("Sync Temps") }
                 }
+                discovered.forEach { (id, label) ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                devId = id
+                                status = "Selected $label ($id)"
+                            },
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+                    ) {
+                        Text("$label • $id", modifier = Modifier.padding(10.dp), fontSize = 11.sp, color = Color.White)
+                    }
+                }
+                OutlinedTextField(value = devId, onValueChange = { devId = it }, label = { Text("Fridge Device ID (auto-filled)") })
                 if (status.isNotEmpty()) Text(status, fontSize = 12.sp, color = Color(0xFF6EE7B7))
             }
         },
@@ -594,17 +764,20 @@ private fun VGuardBleDialog(vm: SmartHomeViewModel, onDismiss: () -> Unit) {
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("V-Guard Smart Pro 1200 (Offline BLE)") },
+        title = { Text("V-Guard Smart Pro 1200 (Auto-Pair BLE)") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
-                    if (state.inverter.bleConnected) "Connected to ${state.inverter.bleName}"
-                    else "Tap Scan BLE to pair directly over Bluetooth (Service 0003cdd0).",
+                    if (state.inverter.bleConnected) "Connected to ${state.inverter.bleName} (auto-reconnects on launch)"
+                    else "Tap Auto-Find V-Guard to detect and pair your inverter automatically over Bluetooth (Service 0003cdd0).",
                     fontSize = 12.sp
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { if (state.isScanningBle) vm.stopBleScan() else vm.startBleScan() }) {
-                        Text(if (state.isScanningBle) "Stop Scan" else "Scan BLE")
+                    Button(onClick = { if (state.isScanningBle) vm.stopBleScan() else vm.startBleScan(autoConnectVGuard = true) }) {
+                        Text(if (state.isScanningBle) "Stop Scan" else "Auto-Find V-Guard")
                     }
                     if (state.inverter.bleConnected) {
                         OutlinedButton(onClick = { vm.disconnectVGuardBle() }) { Text("Disconnect") }

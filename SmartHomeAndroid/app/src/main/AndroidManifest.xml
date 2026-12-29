@@ -18,10 +18,11 @@
         android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="30" />
 
-    <!-- Direct Wi-Fi LAN (Wipro Tuya) + Atomberg & SmartThings REST APIs -->
+    <!-- Direct Wi-Fi LAN (Wipro Tuya) + UDP Auto-Discovery + Atomberg & SmartThings REST APIs -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <uses-feature
         android:name="android.hardware.bluetooth_le"

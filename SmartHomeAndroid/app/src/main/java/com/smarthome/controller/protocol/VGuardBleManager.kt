@@ -66,10 +66,10 @@ class VGuardBleManager(
     private var rxChar: BluetoothGattCharacteristic? = null
     private var scanCallback: ScanCallback? = null
 
-    fun startScan() {
+    fun startScan(autoConnectVGuard: Boolean = false) {
         val scanner = adapter?.bluetoothLeScanner
         if (scanner == null) {
-            onLog("Bluetooth is OFF or unavailable on this phone.", true)
+            onLog("Bluetooth is OFF or unavailable on this tablet.", true)
             return
         }
         stopScan()
@@ -77,7 +77,16 @@ class VGuardBleManager(
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
                 val name = dev.name ?: result.scanRecord?.deviceName ?: "BLE Device"
+                val hasVGuardUuid = result.scanRecord?.serviceUuids?.any { it.uuid == SERVICE_UUID } == true
+                val matchesVGuardName = name.contains("VG", ignoreCase = true) ||
+                    name.contains("V-GUARD", ignoreCase = true) ||
+                    name.contains("SMARTPRO", ignoreCase = true) ||
+                    name.contains("DUPS", ignoreCase = true)
                 onScanDeviceFound(ScannedBleDevice(name = name, address = dev.address, rssi = result.rssi))
+                if (autoConnectVGuard && (hasVGuardUuid || matchesVGuardName)) {
+                    onLog("Auto-detected V-Guard inverter: $name (${dev.address})", false)
+                    connect(dev.address)
+                }
             }
 
             override fun onScanFailed(errorCode: Int) {
@@ -86,7 +95,11 @@ class VGuardBleManager(
         }
         scanCallback = cb
         scanner.startScan(cb)
-        onLog("Scanning nearby BLE devices for V-Guard Smart Pro 1200...", false)
+        onLog(
+            if (autoConnectVGuard) "Auto-scanning BLE for V-Guard Smart Pro 1200..."
+            else "Scanning nearby BLE devices for V-Guard Smart Pro 1200...",
+            false
+        )
     }
 
     fun stopScan() {

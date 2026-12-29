@@ -11,6 +11,7 @@ import com.smarthome.controller.model.SmartHomeState
 import com.smarthome.controller.model.VGuardInverterState
 import com.smarthome.controller.model.WiproLightState
 import com.smarthome.controller.protocol.AtombergApiClient
+import com.smarthome.controller.protocol.DiscoveredTuyaDevice
 import com.smarthome.controller.protocol.SmartThingsApiClient
 import com.smarthome.controller.protocol.VGuardBleManager
 import com.smarthome.controller.protocol.WiproTuyaLanClient
@@ -52,6 +53,69 @@ class SmartHomeViewModel(application: Application) : AndroidViewModel(applicatio
         },
         onLog = { msg, isErr -> addLog("BLE", msg, isErr) }
     )
+
+    init {
+        // Auto-reconnect already-paired V-Guard BLE & refresh Samsung Fridge temps on app launch
+        val saved = _state.value
+        if (!saved.demoMode) {
+            if (saved.inverter.bleAddress.isNotBlank()) {
+                vguardBle.connect(saved.inverter.bleAddress)
+            }
+            if (saved.fridge.stToken.isNotBlank() && saved.fridge.stDeviceId.isNotBlank()) {
+                syncFridgeTemps { addLog("SMARTTHINGS", it) }
+            }
+        }
+    }
+
+    /**
+     * 1-tap Auto-Connect across all 4 devices:
+     * 1. Scans Wi-Fi UDP 6666/6667 to auto-fill Wipro DS12000 IP & Device ID
+     * 2. Reconnects or auto-scans BLE for V-Guard Smart Pro 1200
+     * 3. Auto-discovers Atomberg Fan ID if API Key + Refresh Token are saved
+     * 4. Auto-discovers & syncs Samsung Fridge live temps if SmartThings Token is saved
+     */
+    fun autoConnectAll() {
+        addLog("AUTO-CONNECT", "Starting automatic discovery & sync for all 4 devices...")
+        val s = _state.value
+
+        // 1. Wipro DS12000 local Wi-Fi UDP auto-discovery
+        scanWiproOnWifi { devices, _ ->
+            if (devices.isNotEmpty()) {
+                val first = devices.first()
+                saveWiproConfig(first.ip, first.deviceId, _state.value.light.tuyaLocalKey, _state.value.light.dpsVersion)
+                addLog("AUTO-CONNECT", "Wipro DS12000 auto-filled: ${first.ip} (${first.deviceId})")
+            }
+        }
+
+        // 2. V-Guard Smart Pro 1200 Bluetooth auto-connect / auto-scan
+        if (s.inverter.bleAddress.isNotBlank()) {
+            vguardBle.connect(s.inverter.bleAddress)
+        } else {
+            _state.update { it.copy(scannedBleDevices = emptyList(), isScanningBle = true) }
+            vguardBle.startScan(autoConnectVGuard = true)
+        }
+
+        // 3. Atomberg Aris Contour auto-lookup if credentials saved
+        if (s.fan.apiKey.isNotBlank() && s.fan.refreshToken.isNotBlank() && s.fan.deviceId.isBlank()) {
+            fetchAtombergDevices(s.fan.apiKey, s.fan.refreshToken) { msg ->
+                addLog("AUTO-CONNECT", "Atomberg: $msg")
+            }
+        }
+
+        // 4. Samsung RT41HG6A22S8HL auto-lookup & live temp sync if SmartThings token saved
+        if (s.fridge.stToken.isNotBlank()) {
+            if (s.fridge.stDeviceId.isBlank()) {
+                fetchSmartThingsDevices(s.fridge.stToken) { msg ->
+                    addLog("AUTO-CONNECT", "Samsung: $msg")
+                    if (_state.value.fridge.stDeviceId.isNotBlank()) {
+                        syncFridgeTemps { syncMsg -> addLog("AUTO-CONNECT", syncMsg) }
+                    }
+                }
+            } else {
+                syncFridgeTemps { syncMsg -> addLog("AUTO-CONNECT", syncMsg) }
+            }
+        }
+    }
 
     private fun addLog(tag: String, msg: String, isError: Boolean = false) {
         val entry = LogEntry(time = timeFmt.format(Date()), tag = tag, message = msg, isError = isError)
@@ -117,6 +181,47 @@ class SmartHomeViewModel(application: Application) : AndroidViewModel(applicatio
         addLog("WIPRO", "Saved Tuya LAN config ($ip)")
     }
 
+    fun scanWiproOnWifi(onComplete: (List<DiscoveredTuyaDevice>, String) -> Unit) {
+        addLog("WIPRO SCAN", "Listening on Wi-Fi UDP 6666/6667 for Wipro DS12000...")
+        viewModelScope.launch {
+            WiproTuyaLanClient.scanLocalTuyaDevices(appContext)
+                .onSuccess { list ->
+                    if (list.isEmpty()) {
+                        addLog("WIPRO SCAN", "No Tuya/Wipro beacons heard yet — make sure tablet & batten are on the same Wi-Fi.", isError = true)
+                        onComplete(emptyList(), "No devices found yet. Ensure tablet and Wipro batten are on the same Wi-Fi router and try again.")
+                    } else {
+                        val first = list.first()
+                        addLog("WIPRO SCAN", "Found ${list.size} device(s): ${first.ip} (${first.deviceId}, v${first.version})")
+                        onComplete(list, "Found ${list.size} Tuya/Wipro device(s)! Tap a device below to auto-fill IP & Device ID.")
+                    }
+                }
+                .onFailure { err ->
+                    addLog("WIPRO SCAN", err.message ?: "Scan error", isError = true)
+                    onComplete(emptyList(), "Scan error: ${err.message}")
+                }
+        }
+    }
+
+    fun fetchWiproLocalKey(
+        regionUrl: String,
+        accessId: String,
+        accessSecret: String,
+        deviceId: String,
+        onComplete: (localKey: String?, message: String) -> Unit
+    ) {
+        viewModelScope.launch {
+            WiproTuyaLanClient.fetchLocalKeyFromTuyaCloud(regionUrl, accessId, accessSecret, deviceId)
+                .onSuccess { (key, name) ->
+                    addLog("WIPRO CLOUD", "Fetched Local Key for $name automatically!")
+                    onComplete(key, "Auto-filled Local Key for $name!")
+                }
+                .onFailure { err ->
+                    addLog("WIPRO CLOUD", err.message ?: "Cloud key fetch failed", isError = true)
+                    onComplete(null, "Error: ${err.message}")
+                }
+        }
+    }
+
     // --- 2. ATOMBERG ARIS CONTOUR (Direct API v2) ---
     fun updateFan(transform: (AtombergFanState) -> AtombergFanState, apiCommand: JSONObject, summary: String) {
         val updated = transform(_state.value.fan)
@@ -144,19 +249,29 @@ class SmartHomeViewModel(application: Application) : AndroidViewModel(applicatio
         addLog("ATOMBERG", "Saved Atomberg Developer API credentials")
     }
 
-    fun fetchAtombergDevices(apiKey: String, refreshToken: String, onResult: (String) -> Unit) {
+    fun fetchAtombergDevicesList(
+        apiKey: String,
+        refreshToken: String,
+        onResult: (List<Pair<String, String>>, String) -> Unit
+    ) {
         viewModelScope.launch {
             AtombergApiClient.fetchDevices(apiKey, refreshToken)
                 .onSuccess { list ->
                     if (list.isEmpty()) {
-                        onResult("No Atomberg Wi-Fi fans found on this account.")
+                        onResult(emptyList(), "No Atomberg Wi-Fi fans found on this account.")
                     } else {
                         val first = list.first()
                         saveAtombergConfig(apiKey, refreshToken, first.first)
-                        onResult("Auto-filled: ${first.second} (${first.first})")
+                        onResult(list, "Found ${list.size} fan(s)! Tap one to select.")
                     }
                 }
-                .onFailure { onResult("Error: ${it.message}") }
+                .onFailure { onResult(emptyList(), "Error: ${it.message}") }
+        }
+    }
+
+    fun fetchAtombergDevices(apiKey: String, refreshToken: String, onResult: (String) -> Unit) {
+        fetchAtombergDevicesList(apiKey, refreshToken) { list, msg ->
+            onResult(if (list.isNotEmpty()) "Auto-filled: ${list.first().second} (${list.first().first})" else msg)
         }
     }
 
@@ -183,7 +298,10 @@ class SmartHomeViewModel(application: Application) : AndroidViewModel(applicatio
         addLog("SMARTTHINGS", "Saved Samsung SmartThings credentials")
     }
 
-    fun fetchSmartThingsDevices(token: String, onResult: (String) -> Unit) {
+    fun fetchSmartThingsDevicesList(
+        token: String,
+        onResult: (List<Pair<String, String>>, String) -> Unit
+    ) {
         viewModelScope.launch {
             SmartThingsApiClient.fetchDevices(token)
                 .onSuccess { list ->
@@ -191,13 +309,20 @@ class SmartHomeViewModel(application: Application) : AndroidViewModel(applicatio
                         label.contains("fridge", true) || label.contains("refrigerator", true) || label.contains("rt41", true)
                     } ?: list.firstOrNull()
                     if (match == null) {
-                        onResult("No SmartThings devices found.")
+                        onResult(emptyList(), "No SmartThings devices found.")
                     } else {
                         saveSmartThingsConfig(token, match.first)
-                        onResult("Auto-filled: ${match.second} (${match.first})")
+                        syncFridgeTemps { }
+                        onResult(list, "Found ${list.size} device(s)! Auto-selected ${match.second}.")
                     }
                 }
-                .onFailure { onResult("Error: ${it.message}") }
+                .onFailure { onResult(emptyList(), "Error: ${it.message}") }
+        }
+    }
+
+    fun fetchSmartThingsDevices(token: String, onResult: (String) -> Unit) {
+        fetchSmartThingsDevicesList(token) { list, msg ->
+            onResult(if (list.isNotEmpty()) msg else msg)
         }
     }
 
@@ -225,9 +350,9 @@ class SmartHomeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     // --- 4. V-GUARD SMART PRO 1200 (Direct Phone BLE GATT) ---
-    fun startBleScan() {
+    fun startBleScan(autoConnectVGuard: Boolean = false) {
         _state.update { it.copy(scannedBleDevices = emptyList(), isScanningBle = true) }
-        vguardBle.startScan()
+        vguardBle.startScan(autoConnectVGuard = autoConnectVGuard)
     }
 
     fun stopBleScan() {
