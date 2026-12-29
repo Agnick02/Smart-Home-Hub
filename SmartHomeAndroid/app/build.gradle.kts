@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+base {
+    archivesName.set("SmartHomeHub")
+}
+
 android {
     namespace = "com.smarthome.controller"
     compileSdk = 35
