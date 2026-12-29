@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Smart Home Hub</string>
+    <string name="widget_description">Quick control for Wipro Light, Atomberg Fan, Samsung Fridge, and V-Guard Inverter</string>
+</resources>

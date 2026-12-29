@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.SmartHomeAndroid" parent="android:Theme.Material.NoActionBar" />
+</resources>
